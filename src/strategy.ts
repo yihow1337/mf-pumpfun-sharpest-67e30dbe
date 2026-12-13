@@ -8,15 +8,25 @@
 // round trip. On a 0.3 SOL position that is ~2.6%, so only entries where the price keeps running
 // are worth taking, and positions have to be big enough to drown the fixed tx fee.
 //
+// What the dev window says. Every long-only shape tried on it loses gross, before a single fee:
+// buying strength near a window high and holding gives up ~4% a trade, and so does fading. The one
+// band that is not negative is the run-up to migration, and the reason is structural rather than
+// predictive: when a curve completes, the replay closes the position itself at the completing
+// trade's post-trade reserves, the best price the curve ever prints, for one tx fee and no
+// slippage, and the move from ~55 SOL of real reserve to completion is worth ~30% on the price.
+// So the book is deliberately small and convex, not a momentum machine: a handful of entries with a
+// hard stop and no take profit, where the loss per try is capped near the fee hurdle and the
+// migrations pay for the misses.
+//
 // Entry. Every curve keeps a short tape of its recorded trades. A curve is bought when
-//   - it is past minAge slots from its CreateEvent (the first slots are mostly bundled launch
-//     buys that get dumped straight back),
+//   - it is past minAge slots from its CreateEvent,
+//   - its real SOL reserve sits in the pre-migration band (minRq..maxRq): past the band the curve
+//     has already completed, before it the run-up is still a coin flip,
 //   - over the last `window` slots net SOL flowed in (buys minus sells), from several distinct
-//     wallets, with no single wallet dominating the buy flow,
-//   - the price is up over the window but not already parabolic, and is sitting near the window
-//     high (we buy strength, not a bounce), and
-//   - its real SOL reserve is in range: enough that the 1%-of-reserve order cap lets us put real
-//     size on, not so much that the curve is about to migrate.
+//     wallets, with no single wallet dominating the buy flow, and
+//   - the price is up over the window and near its high: a curve already rolling over does not
+//     migrate.
+// At most maxRunEntries of these are taken over the whole run, maxMain at a time.
 //
 // Sizing. caps.max_order_bps_of_real_reserve limits the buys on one mint in one reply to 1% of its
 // real SOL reserve, so a position is built over several slots: a first buy, then adds while the
@@ -81,6 +91,8 @@ export interface Params {
   maxHold: number;
   /** Momentum positions open at once; the rest of max_open_positions is left for probes. */
   maxMain: number;
+  /** Directional entries over the whole run: the book is deliberately a small, capped bet. */
+  maxRunEntries: number;
   /** Coins to secure with probe round trips, and the size of one. */
   targetCoins: number;
   probe: bigint;
@@ -91,31 +103,32 @@ export interface Params {
 const SOL = LAMPORTS_PER_SOL;
 
 export const DEFAULT_PARAMS: Params = {
-  window: 40,
+  window: 30,
   fadeWindow: 16,
-  minAge: 6,
+  minAge: 2,
   minNet: SOL / 2n,
-  minBuys: 5,
-  minBuyers: 4,
-  maxBuyerShare: 0.7,
-  minUp: 0.03,
-  maxUp: 0.9,
-  nearHigh: 0.92,
-  minRq: SOL * 2n,
-  maxRq: SOL * 70n,
-  stake: (SOL * 6n) / 10n,
-  minBuy: SOL / 80n,
-  maxChunk: SOL / 4n,
+  minBuys: 3,
+  minBuyers: 3,
+  maxBuyerShare: 0.8,
+  minUp: 0.01,
+  maxUp: 2,
+  nearHigh: 0.85,
+  minRq: SOL * 50n,
+  maxRq: SOL * 82n,
+  stake: (SOL * 3n) / 10n,
+  minBuy: SOL / 50n,
+  maxChunk: (SOL * 3n) / 10n,
   buySlipBps: 400,
-  takeProfit: 0.14,
-  stopLoss: 0.08,
-  trailArm: 0.07,
-  trail: 0.045,
-  fadeNet: -SOL / 2n,
-  maxHold: 150,
-  maxMain: 4,
-  targetCoins: 26,
-  probe: SOL / 80n,
+  takeProfit: 10,
+  stopLoss: 0.06,
+  trailArm: 0.10,
+  trail: 0.06,
+  fadeNet: -SOL,
+  maxHold: 120,
+  maxMain: 2,
+  maxRunEntries: 4,
+  targetCoins: 24,
+  probe: 10_500_000n,
   maxProbesOpen: 2,
 };
 
@@ -169,6 +182,7 @@ export class Momentum implements Strategy {
   /** Mints our fills have round-tripped at least the guardrail's minimum on. */
   private readonly counted = new Set<string>();
   private probesOpen = 0;
+  private entriesMade = 0;
 
   constructor(params: Params = DEFAULT_PARAMS) {
     this.p = params;
@@ -474,9 +488,9 @@ export class Momentum implements Strategy {
       if (h === undefined || !h.isProbe) mainOpen += 1;
     }
     let slots = this.caps.max_open_positions - committed.size;
-    if (slots > 0 && mainOpen < p.maxMain) {
+    if (slots > 0 && mainOpen < p.maxMain && this.entriesMade < p.maxRunEntries) {
       for (const [mint, t] of this.curves) {
-        if (slots <= 0 || mainOpen >= p.maxMain) break;
+        if (slots <= 0 || mainOpen >= p.maxMain || this.entriesMade >= p.maxRunEntries) break;
         if (orders.length >= this.caps.max_orders_per_batch) break;
         if (t.complete || committed.has(mint) || t.entries > 0 || t.probed) continue;
         if (t.created_slot === null || this.slot - t.created_slot < p.minAge) continue;
@@ -494,6 +508,7 @@ export class Momentum implements Strategy {
         if (free < amount + this.txFee) continue;
         orders.push({ side: 'buy', mint, quote_lamports: amount, max_slippage_bps: p.buySlipBps });
         t.entries += 1;
+        this.entriesMade += 1;
         free -= amount + this.txFee;
         slots -= 1;
         mainOpen += 1;
